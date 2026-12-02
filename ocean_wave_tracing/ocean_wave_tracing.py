@@ -9,8 +9,9 @@ from netCDF4 import Dataset
 import json
 #from importlib import resources
 from importlib_resources import files, as_file
+from scipy.interpolate import RegularGridInterpolator
 
-from .util_solvers import Advection, WaveNumberEvolution, RungeKutta4
+from .util_solvers import RayEquations, RungeKutta4
 from .util_methods import make_xarray_dataArray, to_xarray_ds, check_velocity_field, check_bathymetry
 
 
@@ -75,14 +76,6 @@ class Wave_tracing():
             logging.info(f'Hardcoding bathymetry to {d_static}m since not given.')
             self.d = check_bathymetry(d=np.ones((ny,nx))*d_static,x=self.x,y=self.y)
 
-        # Computing the horizontal gradients of the bathymetry
-        self.dddx = self.d.differentiate(coord='x',edge_order=2)
-        self.dddy = self.d.differentiate(coord='y',edge_order=2)
-        
-        # Computing the Hessian of the bathymetry
-        self.ddd2x = self.dddx.differentiate(coord='x',edge_order=2)
-        self.ddd2y = self.dddy.differentiate(coord='y',edge_order=2)
-        self.ddd2xy = self.dddx.differentiate(coord='y',edge_order=2)
 
 
         # Setting up the wave rays
@@ -176,6 +169,36 @@ class Wave_tracing():
         idx = (np.abs(array - value)).argmin()
         return idx
 
+    def field_interp(self, xp, yp, idt0, idt1, w):
+        """ Method for interpolating the gridded field values closest to point (xp,yp). Inspired
+        by interacting with Claude LLM.
+
+        The interpolation is bilinear in space using scipy, while in time weightening the closest in time
+
+        args:
+            xp (float): x-point in space
+            yp (float): y-point in space
+            idt0 (int): first time index
+            idt1 (int): last time index
+            w (float): time weight
+
+        returns:
+            directory of values for each field value, with key corresponding to the name
+        """
+        # Fix edge values, such that rays leaving domain use boundary values
+        points = np.column_stack([np.clip(a=yp, a_min=self.y.min(),a_max=self.y.max()), # y
+                                  np.clip(a=xp, a_min=self.x.min(),a_max=self.x.max()) # x
+                                ])
+
+        values = self._interp[idt0](points) # interpolate the points for all fields
+
+        # if between time-steps, weight field closest in time
+        if idt0 != idt1 and w>0:
+            values = (1-w)*values + w*self._interp[idt1](points) 
+
+        return dict(zip(self._field_names, values.T)) # Dictionary with values as key-value pairs
+
+
 
     def c_intrinsic(self,k,d,group_velocity=False):
         """ Computing the intrinsic wave phase and group velocity according
@@ -222,47 +245,29 @@ class Wave_tracing():
         sigma = np.sqrt(g*k*np.tanh(k*d))
         return sigma
 
-    def dsigma_x(self,k,idxs,idys,ray_depths):
-        """ Compute the gradient of sigma in the x-direction due to
-        the bathymetry.
+    def dsigma_dxy(self,k,ray_depths,ray_depth_gradient):
+        """ Compute the gradient of sigma in either the x- or y-direction depending
+        on if the input ray_depth_gradient is in x- or y-.
         """
-        #ray_depths = self.d.isel(y=xa.DataArray(idys,dims='z'),x=xa.DataArray(idxs,dims='z'))
-        #nabla_d_rays = self.dddx.isel(y=xa.DataArray(idys,dims='z'),x=xa.DataArray(idxs,dims='z'))
+
         kd = k*ray_depths
-        nabla_d_rays = self.dddx.values[idys,idxs]
-        dsigma = 0.5*k*np.sqrt((self.g*k) / np.tanh(kd)) * (1-(np.tanh(kd))**2) *nabla_d_rays
+        dsigma = 0.5*k*np.sqrt((self.g*k) / np.tanh(kd)) * (1-(np.tanh(kd))**2) * ray_depth_gradient
         return dsigma
-
-    def dsigma_y(self,k,idxs,idys,ray_depths):
-        """ Compute the gradient of sigma in the y-direction due to
-        the bathymetry.
-        """
-
-        kd = k*ray_depths
-        nabla_d_rays = self.dddy.values[idys,idxs]
-        dsigma = 0.5*k*np.sqrt((self.g*k) / np.tanh(kd)) * (1-(np.tanh(kd))**2) *nabla_d_rays
-        return dsigma
-
-    def grad_c_x(self,k,idxs,idys,ray_depths):
-        """ Compute the phase speed gradient in x-direction 
+    
+    def dc_dxy(self,k,ray_depths,ray_depth_gradient):
+        """ Compute the phase speed gradient in either x- or y-direction depnding on the 
+        on the input ray_depth_gradient
         """
         kd = k*ray_depths
-        nabla_d_rays = self.dddx.values[idys,idxs]
-        nabla_c = 0.5*np.sqrt((self.g*k) / np.tanh(kd)) * (1-(np.tanh(kd))**2) *nabla_d_rays
+        nabla_c = 0.5*np.sqrt((self.g*k) / np.tanh(kd)) * (1-(np.tanh(kd))**2) *ray_depth_gradient
         return nabla_c
         
  
-    def grad_c_y(self,k,idxs,idys,ray_depths):
-        """ Compute the phase speed gradient in y-direction 
+    def dc_dxy_2(self,k,ray_depths,ray_depth_gradient_1,ray_depth_gradient_2,ray_depth_double_gradient):
+        """ Compute the double derivative of the phase speed in either xx-, xy-, yx-, or yy-direction depending on the input
+        ray_depth_gradient, and ray_depth_double_gradient
         """
-        kd = k*ray_depths
-        nabla_d_rays = self.dddy.values[idys,idxs]
-        nabla_c = 0.5*np.sqrt((self.g*k) / np.tanh(kd)) * (1-(np.tanh(kd))**2) *nabla_d_rays
-        return nabla_c
-
-    def c_xx(self,k,idxs,idys,ray_depths):
-        """ Compute the double derivative of the phase speed in x-direction 
-        """
+        
         kd = k*ray_depths
         T = np.tanh(kd)
         alpha =  0.5*np.sqrt(self.g*k)
@@ -270,31 +275,12 @@ class Wave_tracing():
         C = ( (-2*T*k*(1-T**2)*np.sqrt(T)) - (k/np.sqrt(T))*(1-T**2)*(1-T**2) ) / T
         D = (1-T**2)/np.sqrt(T)
 
-        nabla_d_rays = self.dddx.values[idys,idxs]
-        nabla_d_2_rays = self.ddd2x.values[idys,idxs]
+        cross_gradient = ray_depth_gradient_1*ray_depth_gradient_2
 
-        cxx = alpha*C*(nabla_d_rays)**2 + alpha * D * nabla_d_2_rays
+        double_derivative_c = alpha*C*(cross_gradient) + alpha * D * ray_depth_double_gradient
         
-        #nabla_c = 0.5*np.sqrt((self.g*k) / np.tanh(kd)) * (1-(np.tanh(kd))**2) *nabla_d_rays
-        return cxx
+        return double_derivative_c
  
-    def c_yy(self,k,idxs,idys,ray_depths):
-        """ Compute the double derivative of the phase speed in y-direction 
-        """
-        kd = k*ray_depths
-        T = np.tanh(kd)
-        alpha =  0.5*np.sqrt(self.g*k)
-
-        C = ( (-2*T*k*(1-T**2)*np.sqrt(T)) - (k/np.sqrt(T))*(1-T**2)*(1-T**2) ) / T
-        D = (1-T**2)/np.sqrt(T)
-
-        nabla_d_rays = self.dddy.values[idys,idxs]
-        nabla_d_2_rays = self.ddd2y.values[idys,idxs]
-
-        cyy = alpha*C*(nabla_d_rays)**2 + alpha * D * nabla_d_2_rays
-        
-        #nabla_c = 0.5*np.sqrt((self.g*k) / np.tanh(kd)) * (1-(np.tanh(kd))**2) *nabla_d_rays
-        return cyy
 
     def c_xy(self,k,idxs,idys,ray_depths):
         """ Compute the double cross derivative of the phase speed in xy-direction 
@@ -456,8 +442,8 @@ class Wave_tracing():
             self.ray_k[i,0], self.ray_kx[i,0], self.ray_ky[i,0] = self.wave(T=wave_period,
                                                                 theta=theta0[i],
                                                                 d=self.d.sel(y=ys[i],x=xs[i],method='nearest').values,
-                                                                U=self.U.isel(time=self.velocity_idt[i]).sel(y=ys[i],x=xs[i],method='nearest').values,
-                                                                V=self.V.isel(time=self.velocity_idt[i]).sel(y=ys[i],x=xs[i],method='nearest').values
+                                                                U=self.U.isel(time=self.velocity_idt[0]).sel(y=ys[i],x=xs[i],method='nearest').values,
+                                                                V=self.V.isel(time=self.velocity_idt[0]).sel(y=ys[i],x=xs[i],method='nearest').values
                                                                 )
             self.ray_cg[i,0] = self.c_intrinsic(k=self.ray_k[i,0],d=self.d.sel(y=ys[i],x=xs[i],method='nearest'),group_velocity=True)
 
@@ -468,6 +454,148 @@ class Wave_tracing():
         self.check_CFL(cg=np.nanmax(self.ray_cg[:,0]),max_speed=np.nanmax(np.sqrt(self.U**2+self.V**2)))
 
 
+    def _make_gridded_static_fields_and_interpolator(self):
+        """ Method for collecting the gridded static fields - including their gradients - 
+        into a 'temporal' dictionary of horizontal bilinear interpolators.
+    
+        """
+        logger.info('Creating interpolator')
+
+        ###
+        # 1. Bathymetry gradients
+        ###
+ 
+        # Computing the horizontal gradients of the bathymetry
+        self.dddx = self.d.differentiate(coord='x',edge_order=2) #dd/dx
+        self.dddy = self.d.differentiate(coord='y',edge_order=2)
+        
+        # Computing the Hessian of the bathymetry
+        self.dddx_2 = self.dddx.differentiate(coord='x',edge_order=2) #d^2 d/dx^2
+        self.dddy_2 = self.dddy.differentiate(coord='y',edge_order=2)
+        self.dddxy_2 = self.dddx.differentiate(coord='y',edge_order=2)
+        
+        ###
+        # 2. Velocity gradients, which are quasi-stationary (i.e. have time dependance)
+        ###
+        
+        # Compute the horizontal velocity gradients
+        dudx = self.U.differentiate('x')
+        dudy = self.U.differentiate('y')
+        dvdx = self.V.differentiate('x')
+        dvdy = self.V.differentiate('y')
+        
+        self.dudy = dudy
+        self.dudx = dudx
+        self.dvdy = dvdy
+        self.dvdx = dvdx
+
+        # Compute the double spatial (and cross) derivatives the velocity fields
+        dvdx_2 = dvdx.differentiate('x')
+        dudy_2 = dudy.differentiate('y')
+        dudxdy_2 = dudx.differentiate('y')
+        dvdxdy_2 = dvdx.differentiate('y')
+
+        ###
+        # 3. dictify fields 
+        ###
+
+        static_fields = {'d': self.d,
+                         'dddx': self.dddx,
+                         'dddy': self.dddy,
+                         'dddx_2': self.dddx_2,
+                         'dddy_2': self.dddy_2,
+                         'dddxy_2': self.dddxy_2
+                         }
+
+        temporal_fields = {'U':self.U,
+                           'V':self.V,
+                           'dudx': dudx,
+                           'dudy': dudy,
+                           'dvdx': dvdx,
+                           'dvdy': dvdy,
+                           'dvdx_2': dvdx_2,
+                           'dudy_2': dudy_2,
+                           'dudxdy_2': dudxdy_2,
+                           'dvdxdy_2': dvdxdy_2
+                           }
+
+        self._field_names = list(static_fields) + list(temporal_fields)
+
+        ###
+        # 4. Make a bilinear interpolator for each static horizontal field, including each velocity time index
+        ###
+
+        static_values = [f.values for f in static_fields.values()] # bahty fields
+        temporal_values = [f.transpose('time','y','x').values for f in temporal_fields.values()] # current fields
+
+        self._interp = {} # make interpolator as a dictionary, and accessbile as a self. variable
+        
+
+        # Adds an interpolator for all horizontal fields for each unique velocity index
+        for idt in np.unique(self.velocity_idt): 
+            stacked_values = np.stack(static_values + [f[idt] for f in temporal_values], axis=-1)
+            logger.info('idt: {} in interpolator, and size of stacked values: {}'.format(idt, stacked_values.shape))
+            self._interp[idt] = RegularGridInterpolator((self.y,self.x),
+                                                        stacked_values,
+                                                        method='linear',
+                                                        bounds_error=False, # fills in fill value if outside domain. Check if None or NaN should be used
+                                                        fill_value=None)
+
+    def _store_intermediate_values(self,n,u,idt):
+        """ Method for storing / updating along-ray values for each time step
+        """
+        x,y,kx,ky = u
+
+        # 1. Find the field values for each ray closest at the time idt
+        ray_values = self.field_interp(xp=x,yp=y,idt0=idt, idt1=idt,w=0)
+
+        k = np.sqrt(kx**2 + ky**2)
+        d = ray_values['d']
+
+
+        # 2. Store values
+        self.ray_x[:,n], self.ray_y[:,n] = x,y
+        self.ray_kx[:,n], self.ray_ky[:,n] = kx,ky
+        self.ray_k[:,n] = k
+
+        self.ray_cg[:,n] = self.c_intrinsic(k,d=d,group_velocity=True)
+        
+        self.ray_theta[:,n] = np.arctan2(ky,kx) # local wave direction
+        self.ray_theta[:,n] = np.mod(self.ray_theta[:,n],(2*np.pi)) #keep angles between 0 and 2pi
+        self.ray_depth[:,n] = d
+
+        # Current and its gradients
+        self.ray_U[:,n] = ray_values['U']
+        self.ray_V[:,n] = ray_values['V']
+
+        self.ray_dudx[:,n] = ray_values['dudx']
+        self.ray_dvdy[:,n] = ray_values['dvdy']
+        self.ray_dudy[:,n] = ray_values['dudy']
+        self.ray_dvdx[:,n] = ray_values['dvdx']
+        
+        self.ray_dvdx_2[:,n] = ray_values['dvdx_2']
+        self.ray_dudy_2[:,n] = ray_values['dudy_2']
+        self.ray_du2_dxdy[:,n] = ray_values['dudxdy_2']
+        self.ray_dv2_dxdy[:,n] = ray_values['dvdxdy_2']
+
+        # wave celcerity gradients
+        self.d_cx[:,n] = self.dc_dxy(k=k, ray_depths=d, ray_depth_gradient=ray_values['dddx'])
+        self.d_cy[:,n] = self.dc_dxy(k=k, ray_depths=d, ray_depth_gradient=ray_values['dddy'])
+
+        self.dd_cxx[:,n] = self.dc_dxy_2(k=k, ray_depths=d, 
+                                         ray_depth_gradient_1=ray_values['dddx'], 
+                                         ray_depth_gradient_2=ray_values['dddx'], 
+                                         ray_depth_double_gradient=ray_values['dddx_2'])
+        self.dd_cyy[:,n] = self.dc_dxy_2(k=k, ray_depths=d, 
+                                         ray_depth_gradient_1=ray_values['dddy'], 
+                                         ray_depth_gradient_2=ray_values['dddy'], 
+                                         ray_depth_double_gradient=ray_values['dddy_2'])
+        self.dd_cxy[:,n] = self.dc_dxy_2(k=k, ray_depths=d, 
+                                         ray_depth_gradient_1=ray_values['dddx'], 
+                                         ray_depth_gradient_2=ray_values['dddy'], 
+                                         ray_depth_double_gradient=ray_values['dddxy_2'])
+        
+
     def solve(self, solver=RungeKutta4):
         """ Solve the geometrical optics equations numerically by means of the
             method of characteristics
@@ -476,151 +604,51 @@ class Wave_tracing():
         if not callable(solver):
             raise TypeError('f is %s, not a solver' % type(solver))
 
-        ray_k = self.ray_k
-        ray_kx= self.ray_kx
-        ray_ky= self.ray_ky
-        ray_x= self.ray_x
-        ray_y= self.ray_y
-        ray_theta= self.ray_theta
-        ray_cg = self.ray_cg
-
-        U = self.U.data
-        V = self.V.data
-
-        #Compute velocity gradients
-        dudx = self.U.differentiate('x')
-        dudy = self.U.differentiate('y')
-        dvdx = self.V.differentiate('x')
-        dvdy = self.V.differentiate('y')
-
-        # Compute the double derivatives for some of the velocities
-        dv_dx_2 = dvdx.differentiate('x')
-        du_dxdy_2 = dudx.differentiate('y')
-        dv_dxdy_2 = dvdx.differentiate('y')
-        du_dy_2 = dudy.differentiate('y')
-
-        x = self.x
-        y = self.y
-        dt = self.dt
         nt = self.nt
         velocity_idt = self.velocity_idt
-
         counter=0
         t = np.linspace(0,self.T,nt)
+        dt = self.dt
+        
+        #======================================================
+        ### Generate interpolators
+        #======================================================
+
+        self._make_gridded_static_fields_and_interpolator() 
+        
+        #======================================================
+        ### numerical integration of the wave ray equations ###
+        #======================================================
+
+        u = np.array([self.ray_x[:,0], self.ray_y[:,0],self.ray_kx[:,0], self.ray_ky[:,0]]) # the state vector
+        f = RayEquations(self) # rhs.
 
         for n in range(0,nt-1):
-
-            # find indices for each wave ray
-            idxs = np.array([self.find_nearest(x,xval) for xval in ray_x[:,n]])
-            idys = np.array([self.find_nearest(y,yval) for yval in ray_y[:,n]])
-
-            #ray_depth = self.d.isel(y=xa.DataArray(idys,dims='z'),x=xa.DataArray(idxs,dims='z'))
-            ray_depth = self.d.values[idys,idxs]
-
-            self.ray_depth[:,n] = ray_depth
-
-            self.ray_U[:,n] = self.U.values[velocity_idt[n], idys, idxs]
-            self.ray_V[:,n] = self.V.values[velocity_idt[n], idys, idxs]
-
-            self.ray_dudx[:,n] = dudx.values[velocity_idt[n], idys, idxs]
-            self.ray_dvdy[:,n] = dvdy.values[velocity_idt[n], idys, idxs]
-            self.ray_dudy[:,n] = dudy.values[velocity_idt[n], idys, idxs]
-            self.ray_dvdx[:,n] = dvdx.values[velocity_idt[n], idys, idxs]
-            #logger.info() # CHECK FOR BOTH U AND V
+            ### Store along-ray values
+            self._store_intermediate_values(u=u,n=n,idt=velocity_idt[n])
             
-            self.d_cx[:,n] = self.grad_c_x(ray_k[:,n], idxs, idys, ray_depth)
-            self.d_cy[:,n] = self.grad_c_y(ray_k[:,n], idxs, idys, ray_depth)
-
-            self.dd_cxx[:,n] = self.c_xx(ray_k[:,n], idxs, idys, ray_depth)
-            self.dd_cyy[:,n] = self.c_yy(ray_k[:,n], idxs, idys, ray_depth)
-            self.dd_cxy[:,n] = self.c_xy(ray_k[:,n], idxs, idys, ray_depth)
-            self.ray_dvdx_2[:,n] = dv_dx_2.values[velocity_idt[n], idys, idxs]
-            self.ray_dudy_2[:,n] = du_dy_2.values[velocity_idt[n], idys, idxs]
-            self.ray_du2_dxdy[:,n] = du_dxdy_2.values[velocity_idt[n], idys, idxs]
-            self.ray_dv2_dxdy[:,n] = dv_dxdy_2.values[velocity_idt[n], idys, idxs]
-
-            #======================================================
-            ### numerical integration of the wave ray equations ###
-            #======================================================
-
-            # Compute group velocity
-            ray_cg[:,n] = self.c_intrinsic(ray_k[:,n],d=ray_depth,group_velocity=True)
-
-            # ADVECTION
-            f_adv = Advection(cg=ray_cg[:,n], k=ray_k[:,n], kx=ray_kx[:,n], U=U[velocity_idt[n],idys,idxs])
-            ray_x[:,n+1] = solver.advance(u=ray_x[:,n], f=f_adv,k=n,t=t) # NOTE: this k is a counter and not wave number
-
-            f_adv = Advection(cg=ray_cg[:,n], k=ray_k[:,n], kx=ray_ky[:,n], U=V[velocity_idt[n],idys,idxs])
-            ray_y[:,n+1] = solver.advance(u=ray_y[:,n], f=f_adv, k=n, t=t)# NOTE: this k is a counter and not wave number
-
-
-            # EVOLUTION IN WAVE NUMBER
-            self.dsigma_dx[:,n] = self.dsigma_x(ray_k[:,n], idxs, idys,ray_depth)
-            self.dsigma_dy[:,n] = self.dsigma_y(ray_k[:,n], idxs, idys,ray_depth)
-
-            f_wave_nb = WaveNumberEvolution(d_sigma=self.dsigma_dx[:,n], kx=ray_kx[:,n], ky=ray_ky[:,n],
-                                               dUkx=self.ray_dudx[:,n], 
-                                               dUky=self.ray_dvdx[:,n])
+            # update the step
+            f.set_step(t0=t[n],t1=t[n+1],idt0=velocity_idt[n],idt1=velocity_idt[n+1])
             
-            ray_kx[:,n+1] = solver.advance(u=ray_kx[:,n], f=f_wave_nb,k=n, t=t)# NOTE: this "k" is a counter and not wave number
-
-            f_wave_nb = WaveNumberEvolution(d_sigma=self.dsigma_dy[:,n], kx=ray_kx[:,n], ky=ray_ky[:,n],
-                                               dUkx=self.ray_dudy[:,n], 
-                                               dUky=self.ray_dvdy[:,n])
-            
-            ray_ky[:,n+1] = solver.advance(u=ray_ky[:,n], f=f_wave_nb, k=n, t=t)# NOTE: this "k" is a counter and not wave number
-
-            # Compute wave number k
-            ray_k[:,n+1] = np.sqrt(ray_kx[:,n+1]**2+ray_ky[:,n+1]**2)
-
-            # THETA
-            ray_theta[:,n+1] = np.arctan2(ray_ky[:,n+1],ray_kx[:,n+1])
-
-            #keep angles between 0 and 2pi
-            ray_theta[:,n+1] = np.mod(ray_theta[:,n+1],(2*np.pi))
+            # advance the equation
+            u=solver.advance(u=u,f=f,k=n,t=t)
 
             counter += 1
 
         ###
-        # Fill last values in ray_depth, ray_U, ray_V, and ray gradients
+        # Store the last along-ray values
         ###
-        # find indices for each wave ray
-        idxs = np.array([self.find_nearest(x,xval) for xval in ray_x[:,n+1]])
-        idys = np.array([self.find_nearest(y,yval) for yval in ray_y[:,n+1]])
+        self._store_intermediate_values(u=u,n=n,idt=velocity_idt[n]) #n = nt-1
 
-        self.ray_depth[:,n+1] =self.d.values[idys,idxs] 
-
-        self.ray_U[:,n+1] = self.U.values[velocity_idt[n+1], idys, idxs]
-        self.ray_V[:,n+1] = self.V.values[velocity_idt[n+1], idys, idxs]
-        #self.ray_U[:,n+1] = self.U.isel(time=velocity_idt[n+1], y=xa.DataArray(idys,dims='z'),x=xa.DataArray(idxs,dims='z'))
-        #self.ray_V[:,n+1] = self.V.isel(time=velocity_idt[n+1], y=xa.DataArray(idys,dims='z'),x=xa.DataArray(idxs,dims='z'))
-        
-        self.ray_dudx[:,n+1] = dudx.values[velocity_idt[n+1], idys, idxs]
-        self.ray_dvdy[:,n+1] = dvdy.values[velocity_idt[n+1], idys, idxs]
-        self.ray_dudy[:,n+1] = dudy.values[velocity_idt[n+1], idys, idxs]
-        self.ray_dvdx[:,n+1] = dvdx.values[velocity_idt[n+1], idys, idxs]
-        
-        self.dsigma_dx[:,n+1] = self.dsigma_x(ray_k[:,n+1], idxs, idys,self.ray_depth[:,n+1])
-        self.dsigma_dy[:,n+1] = self.dsigma_y(ray_k[:,n+1], idxs, idys,self.ray_depth[:,n+1])
+        ###
+        # Set last values to nan
+        ###
+        self.ray_x[:,n+1] = np.nan
+        self.ray_y[:,n+1] = np.nan
+        self.ray_kx[:,n+1] = np.nan
+        self.ray_ky[:,n+1] = np.nan
 
 
-        self.d_cx[:,n+1] = self.grad_c_x(ray_k[:,n+1], idxs, idys, self.ray_depth[:,n+1])
-        self.d_cy[:,n+1] = self.grad_c_y(ray_k[:,n+1], idxs, idys, self.ray_depth[:,n+1])
-
-        ray_cg[:,n+1] = self.c_intrinsic(ray_k[:,n],d=self.ray_depth[:,n+1],group_velocity=True)
-
-
-        self.dudy = dudy
-        self.dudx = dudx
-        self.dvdy = dvdy
-        self.dvdx = dvdx
-        self.ray_k = ray_k
-        self.ray_kx= ray_kx
-        self.ray_ky= ray_ky
-        self.ray_x= ray_x
-        self.ray_y= ray_y
-        self.ray_theta = ray_theta
-        self.ray_cg = ray_cg
         logging.info('Stoppet at time idt: {}'.format(velocity_idt[n]))
 
     def to_ds(self,**kwargs):
