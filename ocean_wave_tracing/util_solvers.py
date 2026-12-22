@@ -1,4 +1,5 @@
-
+import numpy as np
+"""
 class Advection():
     #def set_variables(self, cg, k, kx, U):
     def __init__(self, cg, k, kx, U):
@@ -28,6 +29,57 @@ class WaveNumberEvolution():
 
         #f = [d_sigma + kx*dUkx + ky*dUky]
         f = -(d_sigma + kx*dUkx + ky*dUky)
+        return f
+"""
+class RayEquations():
+    """
+    Class for solving the rhs. of the ray equations, i.e., solving the full state vector for 
+    u=[x,y,kx,ky]. That is
+        dx/dt = cg * kx/k + U
+        dy/dt = cg * ky/k + V
+        dkx/dt = - (d sigma/dx + kx*dU/dx + ky*dV/dx)
+        dky/dt = - (d sigma/dy + kx*dU/dy + ky*dV/dy)
+
+    Method is initialized with a Wave_tracing object
+    """
+    def __init__(self,wt):
+        self.wt = wt
+    
+    def set_step(self,t0,t1,idt0,idt1):
+        self.t0 , self.t1 , self.idt0 , self.idt1 = t0, t1, idt0, idt1
+
+    def __call__(self, u, t):
+        """ Perform the computations for each step
+        """
+        wt = self.wt
+        x,y,kx,ky = u
+
+        # 1. Find the field values closest in space and time
+
+        w = (t-self.t0) / (self.t1 - self.t0) # the time-weight, if between two timesteps
+        ray_values = wt.field_interp(xp=x,yp=y,idt0=self.idt0, idt1=self.idt1,w=w) # interpolating ray values
+
+        
+        # 2. Compute wave parameters and gradients
+
+        k = np.sqrt(kx**2 + ky**2)
+        cg = wt.c_intrinsic(k,d=ray_values['d'],group_velocity=True)
+        U = ray_values['U']
+        V = ray_values['V']
+        dsigma_dx = wt.dsigma_dxy(k=k,ray_depths=ray_values['d'],ray_depth_gradient=ray_values['dddx'])
+        dsigma_dy = wt.dsigma_dxy(k=k,ray_depths=ray_values['d'],ray_depth_gradient=ray_values['dddy'])
+        dUdx = ray_values['dudx']
+        dUdy = ray_values['dudy']
+        dVdx = ray_values['dvdx']
+        dVdy = ray_values['dvdy']
+
+        # 3. Solve the rhs. of the ray equations, i.e., the state vector
+
+        f = np.array([cg*(kx/k) + U, # x-advection
+                      cg*(ky/k) + V, # y-advection
+                      - (dsigma_dx + kx*dUdx + ky*dVdx), # wavenumber evolution x
+                      - (dsigma_dy + kx*dUdy + ky*dVdy)  # wavenumber evolution y
+                      ])        
         return f
 
 
